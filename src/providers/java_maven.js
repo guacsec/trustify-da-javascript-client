@@ -137,7 +137,7 @@ export default class Java_maven extends Base_java {
 		let ignoredDeps = new Array()
 		let ignoredArgs = new Array()
 		// Stack ignore markers apply across all scopes, independent of the scan selection.
-		this.#getDependencies(manifest, true).forEach(dep => {
+		this.#getDependencies(manifest).forEach(dep => {
 			if (dep.ignore) {
 				ignoredArgs.push(`${dep['groupId']}:${dep['artifactId']}`)
 				//version is not reliable because we're not resolving the effective pom
@@ -296,6 +296,7 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	#getSbomForComponentAnalysis(manifestPath, opts = {}) {
+		const includeScopes = getMavenIncludeScopes(opts)
 		const mvn = this.selectToolBinary(manifestPath, opts)
 		const mvnArgs = this.#getMavenArgs(opts)
 
@@ -307,12 +308,12 @@ export default class Java_maven extends Base_java {
 		} catch (error) {
 			throw new Error(`failed creating maven effective pom`, { cause: error })
 		}
-		// iterate over all dependencies in original pom and collect all ignored ones
+		// collect ignored dependencies from the original pom, whatever their scope
 		let ignored = this.#getDependencies(manifestPath).filter(d => d.ignore)
-		// iterate over all dependencies and create a package for every non-ignored one
+		// keep every effective-pom dependency in a selected scope that is not ignored
 		/** @type [Dependency] */
 		let dependencies = this.#getDependencies(tmpEffectivePom)
-			.filter(d => !this.#dependencyIn(d, ignored))
+			.filter(d => includeScopes.has(d.scope) && !this.#dependencyIn(d, ignored))
 		dependencies = this.#resolveVersionRanges(dependencies, manifestPath, opts)
 		let sbom = new Sbom();
 		let rootDependency = this.#getRootFromPom(tmpEffectivePom, manifestPath);
@@ -366,12 +367,12 @@ export default class Java_maven extends Base_java {
 	/**
 	 * Get a list of dependencies with marking of dependencies commented with
 	 * <!--exhortignore--> or <!--trustify-da-ignore-->.
+	 * Every declaration is returned with its real scope; an absent scope defaults to `compile`.
 	 * @param {string} manifest - path for pom.xml
-	 * @param {boolean} [includeTest=false] - include test declarations for stack ignores; component analysis skips them
 	 * @returns {[Dependency]} an array of dependencies
 	 * @private
 	 */
-	#getDependencies(manifest, includeTest = false) {
+	#getDependencies(manifest) {
 		/** @type [Dependency] */
 		let ignored = []
 		// build xml parser with options
@@ -402,17 +403,15 @@ export default class Java_maven extends Base_java {
 			if (dep['#comment'] && [].concat(dep['#comment']).some(comment => IGNORE_MARKER_REGEX.test(comment))) { // #comment is an array or a string
 				ignore = true
 			}
-			if (includeTest || dep['scope'] !== 'test') {
-				ignored.push({
-					groupId: dep['groupId'],
-					artifactId: dep['artifactId'],
-					version: dep['version'] ? dep['version'].toString() : '*',
-					packaging: dep['type'] || 'jar',
-					classifier: dep['classifier'],
-					scope: dep['scope'] || 'compile',
-					ignore: ignore
-				})
-			}
+			ignored.push({
+				groupId: dep['groupId'],
+				artifactId: dep['artifactId'],
+				version: dep['version'] ? dep['version'].toString() : '*',
+				packaging: dep['type'] || 'jar',
+				classifier: dep['classifier'],
+				scope: dep['scope'] || 'compile',
+				ignore: ignore
+			})
 		})
 		// return list of dependencies
 		return ignored

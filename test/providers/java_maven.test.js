@@ -146,6 +146,8 @@ suite('testing Maven scope selection', function () {
 	const fixtures = 'test/providers/tst_manifests/maven'
 	const runtimeManifest = `${fixtures}/poms_deps_with_no_ignore_long/pom.xml`
 	const scopedManifest = `${fixtures}/pom_with_multiple_modules/module3/pom.xml`
+	// Runtime is opt-in, so component analysis of runtime-scoped ranges must select it.
+	const withRuntime = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,runtime' }
 
 	for (const { scopes, included, excluded } of [
 		{ scopes: 'compile,runtime', included: 'gson', excluded: 'javax.servlet-api' },
@@ -428,9 +430,10 @@ suite('testing Maven scope selection', function () {
 			const invoke = spy(provider, '_invokeCommand')
 
 			// When running component analysis with and without a conflicting scope argument
-			const defaults = provider.provideComponent(manifest)
+			const defaults = provider.provideComponent(manifest, withRuntime)
 			invoke.resetHistory()
 			const result = provider.provideComponent(manifest, {
+				...withRuntime,
 				TRUSTIFY_DA_MVN_ARGS: '["-Dscope=test","-Dstyle.color=never"]'
 			})
 
@@ -473,7 +476,7 @@ suite('testing Maven scope selection', function () {
 				</dependencies>
 			</project>`)
 
-			const result = new Java_maven().provideComponent(manifest)
+			const result = new Java_maven().provideComponent(manifest, withRuntime)
 			const purls = JSON.parse(result.content).components.map(component => component.purl)
 			expect(purls).to.deep.equal(['pkg:maven/org.apache.kafka/kafka-clients@3.6.1'])
 		} finally {
@@ -503,7 +506,7 @@ suite('testing Maven scope selection', function () {
 			</project>`)
 
 			// When running component analysis
-			const result = new Java_maven().provideComponent(manifest)
+			const result = new Java_maven().provideComponent(manifest, withRuntime)
 
 			// Then each variant keeps the version Maven resolved for its own range
 			const purls = JSON.parse(result.content).components.map(component => component.purl)
@@ -596,6 +599,112 @@ suite('testing Maven scope selection', function () {
 		const batchSbom = batch['pkg:maven/org.example/module3@1.0-SNAPSHOT']
 		expect(batchSbom?.dependencies).to.deep.equal(single.dependencies)
 		expect(batchSbom.components.map(component => component.name)).not.to.include('javax.servlet-api')
+	})
+})
+
+suite('testing Maven scope selection in component analysis', function () {
+	this.timeout(40000)
+	let tmpDir
+	let manifest
+
+	suiteSetup(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'maven-component-scope-test-'))
+		manifest = path.join(tmpDir, 'pom.xml')
+		fs.mkdirSync(path.join(tmpDir, 'lib'))
+		fs.writeFileSync(path.join(tmpDir, 'lib', 'tools.jar'), '')
+		// log4j declares no scope; javax.servlet-api is ignored without a scope but
+		// inherits "provided" from dependencyManagement in the effective POM.
+		fs.writeFileSync(manifest, `<project>
+			<modelVersion>4.0.0</modelVersion>
+			<groupId>org.example</groupId><artifactId>component-scopes</artifactId><version>1.0</version>
+			<dependencyManagement><dependencies>
+				<dependency>
+					<groupId>javax.servlet</groupId><artifactId>javax.servlet-api</artifactId>
+					<version>4.0.1</version><scope>provided</scope>
+				</dependency>
+			</dependencies></dependencyManagement>
+			<dependencies>
+				<dependency>
+					<groupId>log4j</groupId><artifactId>log4j</artifactId><version>1.2.17</version>
+				</dependency>
+				<dependency>
+					<groupId>com.google.code.gson</groupId><artifactId>gson</artifactId>
+					<version>2.9.0</version><scope>compile</scope>
+				</dependency>
+				<dependency>
+					<groupId>jakarta.servlet</groupId><artifactId>jakarta.servlet-api</artifactId>
+					<version>5.0.0</version><scope>provided</scope>
+				</dependency>
+				<dependency>
+					<groupId>io.micrometer</groupId><artifactId>micrometer-registry-prometheus</artifactId>
+					<version>1.8.5</version><scope>runtime</scope>
+				</dependency>
+				<dependency>
+					<groupId>junit</groupId><artifactId>junit</artifactId>
+					<version>4.13.2</version><scope>test</scope>
+				</dependency>
+				<dependency>
+					<groupId>com.sun</groupId><artifactId>tools</artifactId><version>1.8.0</version>
+					<scope>system</scope><systemPath>\${project.basedir}/lib/tools.jar</systemPath>
+				</dependency>
+				<dependency>
+					<!--trustify-da-ignore-->
+					<groupId>org.assertj</groupId><artifactId>assertj-core</artifactId>
+					<version>3.24.2</version><scope>test</scope>
+				</dependency>
+				<dependency>
+					<!--exhortignore-->
+					<groupId>javax.servlet</groupId><artifactId>javax.servlet-api</artifactId>
+				</dependency>
+				<dependency>
+					<groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId>
+					<version>1.7.36</version><scope>runtime</scope><!--trustify-da-ignore-->
+				</dependency>
+			</dependencies>
+		</project>`)
+	})
+
+	suiteTeardown(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+	const log4j = 'pkg:maven/log4j/log4j@1.2.17'
+	const gson = 'pkg:maven/com.google.code.gson/gson@2.9.0'
+	const jakartaServlet = 'pkg:maven/jakarta.servlet/jakarta.servlet-api@5.0.0'
+	const micrometer = 'pkg:maven/io.micrometer/micrometer-registry-prometheus@1.8.5'
+	const junit = 'pkg:maven/junit/junit@4.13.2'
+	const tools = 'pkg:maven/com.sun/tools@1.8.0'
+
+	for (const { name, opts, expected } of [
+		{ name: 'the default', opts: {}, expected: [log4j, gson, jakartaServlet, tools] },
+		{
+			name: 'a compile,runtime',
+			opts: { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,runtime' },
+			expected: [log4j, gson, micrometer]
+		},
+		{
+			name: 'an all-scopes',
+			opts: { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,provided,runtime,system,test' },
+			expected: [log4j, gson, jakartaServlet, micrometer, junit, tools]
+		}
+	]) {
+		/** Verifies that component analysis keeps exactly the selected, non-ignored dependencies. */
+		test(`honors ${name} scope selection in component analysis`, () => {
+			// When running component analysis with the selection
+			const result = new Java_maven().provideComponent(manifest, opts)
+
+			// Then only non-ignored dependencies in the selected scopes are reported
+			const purls = JSON.parse(result.content).components.map(component => component.purl)
+			expect(purls).to.have.members(expected)
+		})
+	}
+
+	/** Verifies that an invalid selection fails before Maven is invoked. */
+	test('rejects an invalid scope selection in component analysis', () => {
+		const provider = new Java_maven()
+		const invoke = spy(provider, '_invokeCommand')
+		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,bogus' }
+
+		expect(() => provider.provideComponent(manifest, opts)).to.throw("unknown scope 'bogus'")
+		expect(invoke.called).to.equal(false)
 	})
 })
 

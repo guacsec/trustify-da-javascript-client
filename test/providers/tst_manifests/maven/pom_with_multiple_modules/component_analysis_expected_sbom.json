@@ -120,14 +120,6 @@
 			"bom-ref": "pkg:maven/org.postgresql/postgresql@42.7.1"
 		},
 		{
-			"group": "org.aspectj",
-			"name": "aspectjrt",
-			"version": "1.9.21",
-			"purl": "pkg:maven/org.aspectj/aspectjrt@1.9.21",
-			"type": "library",
-			"bom-ref": "pkg:maven/org.aspectj/aspectjrt@1.9.21"
-		},
-		{
 			"group": "com.google.inject",
 			"name": "guice",
 			"version": "7.0.0",
@@ -216,7 +208,6 @@
 				"pkg:maven/com.google.code.gson/gson@2.9.1",
 				"pkg:maven/mysql/mysql-connector-java@8.0.33",
 				"pkg:maven/org.postgresql/postgresql@42.7.1",
-				"pkg:maven/org.aspectj/aspectjrt@1.9.21",
 				"pkg:maven/com.google.inject/guice@7.0.0",
 				"pkg:maven/org.mapstruct/mapstruct@1.5.5.Final",
 				"pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.16.0",
@@ -274,10 +265,6 @@
 		},
 		{
 			"ref": "pkg:maven/org.postgresql/postgresql@42.7.1",
-			"dependsOn": []
-		},
-		{
-			"ref": "pkg:maven/org.aspectj/aspectjrt@1.9.21",
 			"dependsOn": []
 		},
 		{
