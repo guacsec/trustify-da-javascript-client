@@ -137,6 +137,7 @@ export default class Java_maven extends Base_java {
 		// version and scope are marked as '*' if not specified (we do not use scope yet)
 		let ignoredDeps = new Array()
 		let ignoredArgs = new Array()
+		// Stack ignore markers apply across all scopes, independent of the scan selection.
 		this.#getDependencies(manifest).forEach(dep => {
 			if (dep.ignore) {
 				ignoredArgs.push(`${dep['groupId']}:${dep['artifactId']}`)
@@ -280,6 +281,7 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	#getSbomForComponentAnalysis(manifestPath, opts = {}) {
+		const includeScopes = getMavenIncludeScopes(opts)
 		const mvn = this.selectToolBinary(manifestPath, opts)
 		const mvnArgs = this.#getMavenArgs(opts)
 
@@ -291,12 +293,12 @@ export default class Java_maven extends Base_java {
 		} catch (error) {
 			throw new Error(`failed creating maven effective pom`, { cause: error })
 		}
-		// iterate over all dependencies in original pom and collect all ignored ones
+		// collect ignored dependencies from the original pom, whatever their scope
 		let ignored = this.#getDependencies(manifestPath).filter(d => d.ignore)
-		// iterate over all dependencies and create a package for every non-ignored one
+		// keep every effective-pom dependency in a selected scope that is not ignored
 		/** @type [Dependency] */
 		let dependencies = this.#getDependencies(tmpEffectivePom)
-			.filter(d => !this.#dependencyIn(d, ignored))
+			.filter(d => includeScopes.has(d.scope) && !this.#dependencyIn(d, ignored))
 		dependencies = this.#resolveVersionRanges(dependencies, manifestPath, opts)
 		let sbom = new Sbom();
 		let rootDependency = this.#getRootFromPom(tmpEffectivePom, manifestPath);
@@ -350,6 +352,7 @@ export default class Java_maven extends Base_java {
 	/**
 	 * Get a list of dependencies with marking of dependencies commented with
 	 * <!--exhortignore--> or <!--trustify-da-ignore-->.
+	 * Every declaration is returned with its real scope; an absent scope defaults to `compile`.
 	 * @param {string} manifest - path for pom.xml
 	 * @returns {[Dependency]} an array of dependencies
 	 * @private
@@ -385,15 +388,13 @@ export default class Java_maven extends Base_java {
 			if (dep['#comment'] && [].concat(dep['#comment']).some(comment => IGNORE_MARKER_REGEX.test(comment))) { // #comment is an array or a string
 				ignore = true
 			}
-			if (dep['scope'] !== 'test') {
-				ignored.push({
-					groupId: dep['groupId'],
-					artifactId: dep['artifactId'],
-					version: dep['version'] ? dep['version'].toString() : '*',
-					scope: '*',
-					ignore: ignore
-				})
-			}
+			ignored.push({
+				groupId: dep['groupId'],
+				artifactId: dep['artifactId'],
+				version: dep['version'] ? dep['version'].toString() : '*',
+				scope: dep['scope'] || 'compile',
+				ignore: ignore
+			})
 		})
 		// return list of dependencies
 		return ignored
@@ -408,7 +409,8 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	#dependencyIn(dep, deps) {
-		return deps.filter(d => dep.artifactId === d.artifactId && dep.groupId === d.groupId && dep.scope === d.scope).length > 0
+		// Ignore markers match across scopes, as when every POM entry used '*'.
+		return deps.some(d => dep.artifactId === d.artifactId && dep.groupId === d.groupId)
 	}
 
 	/**
@@ -455,22 +457,21 @@ export default class Java_maven extends Base_java {
 			const content = fs.readFileSync(tmpDepTree)
 			const lines = content.toString().split(EOL).filter(l => l.trim() !== '')
 
-			// Build a map of groupId:artifactId -> resolved version from depth-1 entries.
-			// Component analysis skips test dependencies, so a test-scoped copy in the
-			// full tree must not overwrite the version of the copy in use.
+			// Build a map of groupId:artifactId:scope -> resolved version from depth-1 entries,
+			// so a copy in one scope cannot overwrite the version of a copy in another.
 			/** @type {Map<string, string>} */
 			const resolvedVersions = new Map()
 			for (const line of lines) {
-				if (this._getDepth(line) === 1 && this.parseCoordinate(line).scope !== 'test') {
-					const purl = this.parseDep(line)
-					resolvedVersions.set(`${purl.namespace}:${purl.name}`, purl.version)
+				if (this._getDepth(line) === 1) {
+					const coord = this.parseCoordinate(line)
+					resolvedVersions.set(`${coord.groupId}:${coord.artifactId}:${coord.scope}`, coord.version)
 				}
 			}
 
 			// Replace version ranges with resolved concrete versions
 			return dependencies.map(dep => {
 				if (this.#isVersionRange(dep.version)) {
-					const key = `${dep.groupId}:${dep.artifactId}`
+					const key = `${dep.groupId}:${dep.artifactId}:${dep.scope}`
 					const resolved = resolvedVersions.get(key)
 					if (resolved) {
 						return { ...dep, version: resolved }
