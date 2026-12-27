@@ -450,6 +450,68 @@ suite('testing Maven scope selection', function () {
 		}
 	})
 
+	for (const { name, dependencies, expected } of [
+		{
+			name: 'two runtime variants distinguished only by classifier',
+			dependencies: `
+				<dependency>
+					<groupId>org.apache.kafka</groupId><artifactId>kafka-clients</artifactId>
+					<version>[3.6.1]</version><scope>runtime</scope>
+				</dependency>
+				<dependency>
+					<groupId>org.apache.kafka</groupId><artifactId>kafka-clients</artifactId>
+					<version>[3.0.1]</version><classifier>test</classifier><scope>runtime</scope>
+				</dependency>`,
+			expected: ['pkg:maven/org.apache.kafka/kafka-clients@3.6.1', 'pkg:maven/org.apache.kafka/kafka-clients@3.0.1']
+		},
+		{
+			name: 'a test JAR with the implicit tests classifier',
+			dependencies: `
+				<dependency>
+					<groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>
+					<version>[3.14.0]</version><type>test-jar</type>
+				</dependency>`,
+			expected: ['pkg:maven/org.apache.commons/commons-lang3@3.14.0']
+		},
+		{
+			name: 'a test JAR with an explicitly empty classifier next to a tests-classified JAR',
+			dependencies: `
+				<dependency>
+					<groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>
+					<version>[3.13.0]</version><type>test-jar</type><classifier/>
+				</dependency>
+				<dependency>
+					<groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>
+					<version>3.14.0</version><classifier>tests</classifier>
+				</dependency>`,
+			expected: ['pkg:maven/org.apache.commons/commons-lang3@3.13.0', 'pkg:maven/org.apache.commons/commons-lang3@3.14.0']
+		}
+	]) {
+		/** Verifies that each type and classifier variant keeps the version Maven resolved for its own range. */
+		test(`resolves version ranges for ${name}`, () => {
+			const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'maven-scope-test-'))
+			try {
+				// Given a POM whose ranged artifacts differ only by type or classifier
+				const manifest = path.join(tmpDir, 'pom.xml')
+				fs.writeFileSync(manifest, `<project>
+					<modelVersion>4.0.0</modelVersion>
+					<groupId>org.example</groupId><artifactId>ranges</artifactId><version>1.0</version>
+					<dependencies>${dependencies}
+					</dependencies>
+				</project>`)
+
+				// When Maven resolves the ranges during component analysis
+				const result = new Java_maven().provideComponent(manifest)
+
+				// Then every variant gets its own concrete version, not the range
+				expect(JSON.parse(result.content).components.map(component => component.purl))
+					.to.have.members(expected)
+			} finally {
+				fs.rmSync(tmpDir, { recursive: true, force: true })
+			}
+		})
+	}
+
 	/** Verifies that batch analysis sends the same selected dependency graph as single analysis. */
 	test('applies the selected scopes to batch SBOMs', async () => {
 		// Given the actual workspace discovery and providers, replacing only the backend call
@@ -838,6 +900,45 @@ suite('testing the java-maven SHA-256 hash computation', () => {
 			expect(warnSpy.firstCall.args[0]).to.equal(
 				'Maven hash: 1 of 2 artifacts could not be read from the local .m2 cache; SBOM will be generated without hashes for those components.'
 			)
+		} finally {
+			warnSpy.restore()
+		}
+	})
+
+	/** Verifies that stack analysis reads jars only for components kept by the scope selection. */
+	test('verify stack analysis hashes only dependencies in the selected scopes', async () => {
+		// Given a Maven tree with a cached compile jar and an uncached test-scoped jar
+		const depTree = [
+			'com.example:root:pom:1.0.0',
+			'+- log4j:log4j:jar:1.2.17:compile',
+			'\\- com.example:test-only-lib:jar:9.9.9:test'
+		].join(os.EOL)
+		const mockInvokeCommand = (bin, args) => {
+			const outputArg = args.find(arg => arg.startsWith('-DoutputFile='))
+			if (args.some(arg => arg.endsWith(':tree')) && outputArg) {
+				fs.writeFileSync(outputArg.slice('-DoutputFile='.length), depTree)
+			}
+			return ''
+		}
+		const MockedJavaMaven = await esmock('../../src/providers/java_maven.js', {
+			'../../src/providers/base_java.js': await esmock('../../src/providers/base_java.js', {
+				'../../src/tools.js': { invokeCommand: mockInvokeCommand }
+			})
+		})
+		const warnSpy = spy(console, 'warn')
+		try {
+			// When generating a stack SBOM with the default scope selection
+			const result = await new MockedJavaMaven().provideStack(
+				'test/providers/tst_manifests/maven/pom_deps_with_no_ignore/pom.xml',
+				{ 'TRUSTIFY_DA_MVN_REPO': tmpM2Repo }
+			)
+
+			// Then the compile jar is hashed and the excluded test jar is never read
+			const components = JSON.parse(result.content).components
+			expect(components.find(c => c.name === 'log4j').hashes)
+				.to.deep.equal([{ alg: 'SHA-256', content: expectedDigest }])
+			expect(components.map(c => c.name)).not.to.include('test-only-lib')
+			expect(warnSpy.called).to.equal(false)
 		} finally {
 			warnSpy.restore()
 		}
