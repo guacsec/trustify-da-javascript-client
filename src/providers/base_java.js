@@ -20,18 +20,11 @@ export const ecosystem_maven = 'maven'
 export const ecosystem_gradle = 'gradle'
 
 /**
- * Maven 3 artifact types that resolve to a JAR and their implicit classifiers.
- * Verbose trees print the same artifact under either form, e.g. a resolved
+ * Maven 3 artifact types whose files are JARs. Verbose trees print a resolved row
+ * with its type and an omitted row with its extension, e.g. a resolved
  * `x:test-jar:tests:1.0` row and an omitted `(x:jar:tests:1.0 ...)` row.
  */
-const MAVEN_JAR_TYPES = new Map([
-	['ejb', ''],
-	['ejb-client', 'client'],
-	['javadoc', 'javadoc'],
-	['java-source', 'sources'],
-	['maven-plugin', ''],
-	['test-jar', 'tests']
-])
+const MAVEN_JAR_TYPES = new Set(['ejb', 'ejb-client', 'javadoc', 'java-source', 'maven-plugin', 'test-jar'])
 
 export default class Base_Java {
 	DEP_REGEX = /(([-a-zA-Z0-9._]{2,})|[0-9])/g
@@ -84,9 +77,10 @@ export default class Base_Java {
 		const parseRow = line => {
 			const coord = this.parseCoordinate(line)
 			const purl = this.parseDep(line)
+			const extension = MAVEN_JAR_TYPES.has(coord.packaging) ? 'jar' : coord.packaging
 			// Type and classifier are part of the key because one PURL can name two
 			// artifacts with different scopes, e.g. `x:jar:1.0:compile` and `x:pom:1.0:test`.
-			const scopeKey = `${this._mavenArtifactKey(coord)}:${coord.version}`
+			const scopeKey = `${coord.groupId}:${coord.artifactId}:${extension}:${coord.classifier ?? ''}:${coord.version}`
 			return {
 				depth: this._getDepth(line),
 				purl,
@@ -205,21 +199,6 @@ export default class Base_Java {
 			version = override[1]
 		}
 		return { groupId, artifactId, packaging, classifier, version, scope, overridden }
-	}
-
-	/**
-	 * Match Maven artifacts by extension and classifier before converting them to SBOM PURLs.
-	 * The caller adds the resolved version or scope as needed for its lookup.
-	 * @param {{groupId: string, artifactId: string, packaging?: string, classifier?: string|null}} coord
-	 * @returns {string}
-	 * @protected
-	 */
-	_mavenArtifactKey({ groupId, artifactId, packaging = 'jar', classifier }) {
-		const implicitClassifier = MAVEN_JAR_TYPES.get(packaging)
-		const extension = implicitClassifier === undefined ? packaging : 'jar'
-		// Only an absent POM classifier gets the type default. A tree's null is already resolved.
-		const resolvedClassifier = classifier === undefined ? implicitClassifier : classifier
-		return `${groupId}:${artifactId}:${extension}:${resolvedClassifier ?? ''}`
 	}
 
 	/**
