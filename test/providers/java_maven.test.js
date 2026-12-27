@@ -146,6 +146,10 @@ suite('testing Maven scope selection', function () {
 	const fixtures = 'test/providers/tst_manifests/maven'
 	const runtimeManifest = `${fixtures}/poms_deps_with_no_ignore_long/pom.xml`
 	const scopedManifest = `${fixtures}/pom_with_multiple_modules/module3/pom.xml`
+	/** Reads a dependency tree recorded from real Maven (`mvn dependency:tree -Dverbose`). */
+	const realTree = name => fs.readFileSync(`${fixtures}/scope_selection/${name}.txt`, 'utf8')
+		.trimEnd().split(/\r?\n/).join(os.EOL)
+	const scopePurl = (name, version = '1.0') => `pkg:maven/org.example.scopes/${name}@${version}`
 
 	for (const { scopes, included, excluded } of [
 		{ scopes: 'compile,runtime', included: 'gson', excluded: 'javax.servlet-api' },
@@ -254,13 +258,9 @@ suite('testing Maven scope selection', function () {
 
 	/** Verifies that a classifier beginning with a scope name is not the scope column. */
 	test('includes provided and system dependencies by default', () => {
-		// Given a tree whose system dependency has a classifier beginning with "test"
+		// Given a real tree whose system dependency has a classifier beginning with "test"
 		const provider = new Java_maven()
-		const tree = [
-			'org.example:module3:jar:1.0-SNAPSHOT',
-			'+- example:provided-library:jar:1.0:provided',
-			'\\- example:local-library:jar:test-fixture:1.0:system'
-		].join(os.EOL)
+		const tree = realTree('provided_and_system')
 
 		// When generating default and narrowed SBOMs from the same tree
 		const defaults = provider.createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map())
@@ -269,129 +269,98 @@ suite('testing Maven scope selection', function () {
 
 		// Then the default includes both dependencies, while the narrowed set excludes both
 		expect(JSON.parse(defaults).components.map(component => component.name))
-			.to.have.members(['provided-library', 'local-library'])
+			.to.have.members(['leaf', 'local-library'])
 		expect(JSON.parse(narrowed).components ?? []).to.deep.equal([])
 	})
 
 	/** Verifies that omitted rows use the winning artifact's scope, including aliases and classifiers. */
 	test('filters omitted rows by their resolved scope', () => {
-		// Given compile artifacts repeated as omitted runtime rows
+		// Given a real tree where compile artifacts repeat as omitted rows labeled with the runtime path scope,
+		// including a test-jar printed as jar:tests and a classified conflict
 		const provider = new Java_maven()
-		const tree = [
-			'org.example:module3:jar:1.0-SNAPSHOT',
-			'+- io.micrometer:micrometer-core:jar:1.8.5:compile',
-			'+- org.apache.commons:commons-lang3:test-jar:tests:3.14.0:compile',
-			'+- example:native:jar:linux:2.0:compile',
-			'\\- io.micrometer:micrometer-registry-prometheus:jar:1.8.5:runtime',
-			'   +- (io.micrometer:micrometer-core:jar:1.8.5:runtime - omitted for duplicate)',
-			'   +- (org.apache.commons:commons-lang3:jar:tests:3.14.0:runtime - omitted for duplicate)',
-			'   \\- (example:native:jar:linux:1.0:runtime - omitted for conflict with 2.0)'
-		].join(os.EOL)
+		const tree = realTree('omitted_rows_with_path_scopes')
 		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'runtime' }
 
 		// When generating a runtime-only SBOM
 		const sbom = JSON.parse(provider.createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
 
 		// Then no runtime-labeled duplicate or conflict pulls a compile artifact into the SBOM
-		expect(sbom.components.map(component => component.name))
-			.to.have.members(['micrometer-registry-prometheus'])
+		expect(sbom.components.map(component => component.name)).to.have.members(['runtime-parent'])
 	})
 
 	/** Verifies that an excluded artifact type cannot overwrite the scope of a selected artifact. */
 	test('keeps the compile JAR when the same coordinates have a test POM', () => {
-		// Given a real Maven tree with two artifact types that use the same SBOM PURL
-		const tree = [
-			'org.example:module3:jar:1.0-SNAPSHOT',
-			'+- com.google.code.gson:gson:jar:2.9.1:compile',
-			'\\- com.google.code.gson:gson:pom:2.9.1:test'
-		].join(os.EOL)
+		// Given a real tree with two artifact types that use the same SBOM PURL
+		const tree = realTree('jar_and_pom_types')
 
 		// When generating a compile-only SBOM
 		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile' }
 		const sbom = JSON.parse(new Java_maven().createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
 
 		// Then the compile JAR and its direct edge remain
-		const gson = 'pkg:maven/com.google.code.gson/gson@2.9.1'
-		expect(sbom.components?.map(component => component.purl)).to.deep.equal([gson])
-		expect(sbom.dependencies[0].dependsOn).to.deep.equal([gson])
+		expect(sbom.components?.map(component => component.purl)).to.deep.equal([scopePurl('leaf')])
+		expect(sbom.dependencies[0].dependsOn).to.deep.equal([scopePurl('leaf')])
 	})
 
-	for (const { excluded, selected, opts } of [
-		{ excluded: 'test', selected: 'compile', opts: {} },
-		{ excluded: 'compile', selected: 'runtime', opts: { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'runtime' } }
+	for (const { excluded, tree, opts } of [
+		{ excluded: 'test', tree: 'excluded_test_parent', opts: {} },
+		{ excluded: 'compile', tree: 'excluded_compile_parent', opts: { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'runtime' } }
 	]) {
 		/** Verifies that selected dependencies cannot bypass an excluded parent or remain disconnected. */
 		test(`prunes descendants reached only through an excluded ${excluded} parent`, () => {
-			// Given two selected descendants behind an excluded parent and one direct dependency
+			// Given a real tree with two descendants behind an excluded parent and one direct dependency
 			const provider = new Java_maven()
-			const tree = [
-				'org.example:module3:jar:1.0-SNAPSHOT',
-				`+- example:excluded-parent:jar:1.0:${excluded}`,
-				`|  \\- example:selected-child:jar:1.0:${selected}`,
-				`|     \\- example:selected-grandchild:jar:1.0:${selected}`,
-				`\\- example:selected-direct:jar:1.0:${selected}`
-			].join(os.EOL)
 
 			// When generating an SBOM without the parent's scope
-			const sbom = JSON.parse(provider.createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
+			const sbom = JSON.parse(provider.createSbomFileFromTextFormat(realTree(tree), [], opts, scopedManifest, new Map()))
 
 			// Then only the directly reachable dependency and its original edge remain
-			expect(sbom.components.map(component => component.purl)).to.deep.equal(['pkg:maven/example/selected-direct@1.0'])
+			expect(sbom.components.map(component => component.purl)).to.deep.equal([scopePurl('leaf')])
 			expect(sbom.dependencies).to.deep.equal([
-				{ ref: 'pkg:maven/org.example/module3@1.0-SNAPSHOT', dependsOn: ['pkg:maven/example/selected-direct@1.0'] },
-				{ ref: 'pkg:maven/example/selected-direct@1.0', dependsOn: [] }
+				{ ref: scopePurl(tree), dependsOn: [scopePurl('leaf')] },
+				{ ref: scopePurl('leaf'), dependsOn: [] }
 			])
 		})
 	}
 
-	/** Verifies that an original path through a selected parent keeps a shared dependency reachable. */
+	/** Verifies that a dependency Maven prints under an excluded parent keeps its children under a selected parent. */
 	test('keeps a dependency under its selected parents when its resolved row is not', () => {
-		// Given a compile dependency resolved under a test parent but also omitted under a compile parent
+		// Given a real tree where Maven prints a compile dependency in full under a test parent,
+		// and only as an omitted duplicate, without children, under a compile parent
 		const provider = new Java_maven()
-		const tree = [
-			'org.example:module3:jar:1.0-SNAPSHOT',
-			'+- net.minidev:accessors-smart:jar:1.2:test',
-			'|  \\- org.ow2.asm:asm:jar:5.0.4:compile',
-			'|     \\- example:shared-child:jar:1.0:compile',
-			'\\- io.quarkus:quarkus-core:jar:2.13.5.Final:compile',
-			'   \\- (org.ow2.asm:asm:jar:5.0.4:compile - omitted for duplicate)'
-		].join(os.EOL)
+		const tree = realTree('shared_under_test_parent')
 
 		// When generating an SBOM with the default selection
 		const sbom = JSON.parse(provider.createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map()))
 
-		// Then the dependency stays under its compile parent and is not promoted to the root
-		const dependsOn = Object.fromEntries(sbom.dependencies.map(dep => [dep.ref, dep.dependsOn]))
-		expect(dependsOn['pkg:maven/org.example/module3@1.0-SNAPSHOT'])
-			.to.deep.equal(['pkg:maven/io.quarkus/quarkus-core@2.13.5.Final'])
-		expect(dependsOn['pkg:maven/io.quarkus/quarkus-core@2.13.5.Final'])
-			.to.deep.equal(['pkg:maven/org.ow2.asm/asm@5.0.4'])
-		expect(dependsOn['pkg:maven/org.ow2.asm/asm@5.0.4'])
-			.to.deep.equal(['pkg:maven/example/shared-child@1.0'])
+		// Then the dependency and its child stay under the compile parent, as on Maven's compile classpath
+		expect(sbom.dependencies).to.have.deep.members([
+			{ ref: scopePurl('shared_under_test_parent'), dependsOn: [scopePurl('compile-parent')] },
+			{ ref: scopePurl('compile-parent'), dependsOn: [scopePurl('shared')] },
+			{ ref: scopePurl('shared'), dependsOn: [scopePurl('shared-child')] },
+			{ ref: scopePurl('shared-child'), dependsOn: [] }
+		])
 	})
 
-	/** Verifies that a legacy conflict PURL does not make a distinct classified branch reachable. */
-	test('prunes a disconnected branch behind a classified conflict', () => {
-		// Given an omitted conflict under a selected parent and a classified winner under an excluded parent
-		const tree = [
-			'example:root:jar:1.0',
-			'+- example:test-parent:jar:1.0:test',
-			'|  \\- example:native:jar:linux:2.0:compile',
-			'|     \\- example:child:jar:1.0:compile',
-			'\\- example:compile-parent:jar:1.0:compile',
-			'   \\- (example:native:jar:linux:1.0:compile - omitted for conflict with 2.0)'
-		].join(os.EOL)
+	/**
+	 * Verifies that a classified artifact losing a version conflict keeps the output stack analysis
+	 * produced before scope selection. Known gap: Maven also ships the winner's child, but conflict rows
+	 * drop the classifier from their PURL, so they cannot be matched to the winner's row.
+	 */
+	test('keeps the earlier output for a classified artifact that loses a version conflict', () => {
+		// Given a real tree where the classified winner is printed under a test parent
+		// and the losing version is omitted for conflict under a compile parent
+		const tree = realTree('classified_conflict')
 
-		// When generating a compile-only SBOM
-		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile' }
-		const sbom = JSON.parse(new Java_maven().createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
+		// When generating an SBOM with the default selection
+		const sbom = JSON.parse(new Java_maven().createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map()))
 
-		// Then the conflict keeps its legacy PURL without retaining or reparenting the classified winner's child
-		const parent = 'pkg:maven/example/compile-parent@1.0'
-		const native = 'pkg:maven/example/native@2.0'
+		// Then the conflict keeps its unclassified PURL, and the winner's child is neither kept nor left disconnected
+		const parent = scopePurl('native-1-parent')
+		const native = scopePurl('native', '2.0')
 		expect(sbom.components.map(component => component.purl)).to.have.members([parent, native])
 		expect(sbom.dependencies).to.have.deep.members([
-			{ ref: 'pkg:maven/example/root@1.0', dependsOn: [parent] },
+			{ ref: scopePurl('classified_conflict'), dependsOn: [parent] },
 			{ ref: parent, dependsOn: [native] },
 			{ ref: native, dependsOn: [] }
 		])

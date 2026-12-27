@@ -19,7 +19,11 @@ import { getCustomPath, getWrapperPreference, invokeCommand, traverseForWrapper 
 export const ecosystem_maven = 'maven'
 export const ecosystem_gradle = 'gradle'
 
-/** Maven 3 artifact types that resolve to a JAR and their implicit classifiers. */
+/**
+ * Maven 3 artifact types that resolve to a JAR and their implicit classifiers.
+ * Verbose trees print the same artifact under either form, e.g. a resolved
+ * `x:test-jar:tests:1.0` row and an omitted `(x:jar:tests:1.0 ...)` row.
+ */
 const MAVEN_JAR_TYPES = new Map([
 	['ejb', ''],
 	['ejb-client', 'client'],
@@ -80,11 +84,17 @@ export default class Base_Java {
 		const parseRow = line => {
 			const coord = this.parseCoordinate(line)
 			const purl = this.parseDep(line)
+			// Type and classifier are part of the key because one PURL can name two
+			// artifacts with different scopes, e.g. `x:jar:1.0:compile` and `x:pom:1.0:test`.
 			const scopeKey = `${this._mavenArtifactKey(coord)}:${coord.version}`
 			return {
 				depth: this._getDepth(line),
 				purl,
 				scopeKey,
+				// A conflict row matches its winner's scopeKey but can have a different
+				// PURL: `(x:jar:linux:1.0 - omitted for conflict with 2.0)` becomes x@2.0,
+				// while the winner is x@2.0-linux. Known gap: the winner's children are
+				// not followed from such a row, although Maven ships them.
 				key: `${scopeKey}|${purl.toString()}`,
 				scope: coord.scope,
 				omitted: this._isOmittedLine(line)
@@ -92,6 +102,10 @@ export default class Base_Java {
 		}
 		const end = lines.findIndex(line => this._getDepth(line) <= 0)
 		const rows = (end === -1 ? lines : lines.slice(0, end)).map(parseRow)
+		// Path scope and resolved scope can differ in both directions: a compile
+		// dependency can be printed in full under a test parent, with only an omitted
+		// duplicate under a compile parent, and a runtime parent can list omitted
+		// rows labeled runtime for artifacts Maven resolved as compile.
 		const resolvedScopes = new Map(rows.filter(row => !row.omitted).map(row => [row.scopeKey, row.scope]))
 
 		const rootRow = { ...parseRow(root), depth: 0, selected: true }
@@ -112,8 +126,10 @@ export default class Base_Java {
 			}
 		}
 
-		// Duplicates can supply alternate paths, but a conflict's legacy PURL
-		// can differ from the winner's. Only follow edges from the same PURL.
+		// A selected row can sit under an unselected one. With only runtime selected,
+		// in `a (compile) -> b (runtime) -> c (runtime)` the a -> b edge is dropped, so
+		// b -> c must be dropped too. Edges are followed by key, so children printed
+		// under a dependency's resolved row are also reached from its omitted duplicates.
 		const reachable = new Set([rootRow.key])
 		const pending = [rootRow.key]
 		while (pending.length > 0) {

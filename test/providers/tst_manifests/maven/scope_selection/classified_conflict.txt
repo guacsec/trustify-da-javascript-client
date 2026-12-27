@@ -1,0 +1,6 @@
+org.example.scopes:classified_conflict:jar:1.0
++- org.example.scopes:native-2-parent:jar:1.0:test
+|  \- org.example.scopes:native:jar:linux:2.0:compile
+|     \- org.example.scopes:native-child:jar:1.0:compile
+\- org.example.scopes:native-1-parent:jar:1.0:compile
+   \- (org.example.scopes:native:jar:linux:1.0:compile - omitted for conflict with 2.0)
