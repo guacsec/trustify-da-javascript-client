@@ -936,6 +936,49 @@ suite('testing the java-maven SHA-256 hash computation', () => {
 		}
 	})
 
+	/** Verifies that an excluded variant sharing a selected component's PURL does not supply its hash. */
+	test('verify stack analysis hashes the selected variant when an excluded variant shares its PURL', async () => {
+		// Given a test-scoped jar listed before a compile-scoped zip; both become pkg:maven/org.example/dual@1.0
+		const dualDir = path.join(tmpM2Repo, 'org', 'example', 'dual', '1.0')
+		fs.mkdirSync(dualDir, { recursive: true })
+		fs.writeFileSync(path.join(dualDir, 'dual-1.0.jar'), Buffer.from('test-scoped-jar'))
+		fs.writeFileSync(path.join(dualDir, 'dual-1.0.zip'), Buffer.from('compile-scoped-zip'))
+		const depTree = [
+			'com.example:root:jar:1.0.0',
+			'+- org.example:dual:jar:1.0:test',
+			'\\- org.example:dual:zip:1.0:compile'
+		].join(os.EOL)
+
+		// When creating the SBOM with only the compile scope selected
+		const sbom = JSON.parse(await new Java_maven().createSbomFileFromTextFormat(
+			depTree, [], { 'TRUSTIFY_DA_MVN_REPO': tmpM2Repo },
+			'test/providers/tst_manifests/maven/pom_deps_with_no_ignore/pom.xml', new Set(['compile'])
+		))
+
+		// Then the component carries the digest of the compile-scoped zip
+		const compileZipDigest = crypto.createHash('sha256').update('compile-scoped-zip').digest('hex')
+		expect(sbom.components.find(c => c.name === 'dual').hashes)
+			.to.deep.equal([{ alg: 'SHA-256', content: compileZipDigest }])
+	})
+
+	/** Verifies that the scope filter on hashing leaves the scope-less root row alone. */
+	test('verify stack analysis still hashes the root artifact', async () => {
+		// Given a cached jar for the root project, whose tree row has no scope column
+		const rootDir = path.join(tmpM2Repo, 'com', 'example', 'hashed-root', '1.0.0')
+		fs.mkdirSync(rootDir, { recursive: true })
+		fs.writeFileSync(path.join(rootDir, 'hashed-root-1.0.0.jar'), jarContent)
+		const depTree = 'com.example:hashed-root:jar:1.0.0\n\\- log4j:log4j:jar:1.2.17:compile'
+
+		// When creating the SBOM with only the compile scope selected
+		const sbom = JSON.parse(await new Java_maven().createSbomFileFromTextFormat(
+			depTree, [], { 'TRUSTIFY_DA_MVN_REPO': tmpM2Repo },
+			'test/providers/tst_manifests/maven/pom_deps_with_no_ignore/pom.xml', new Set(['compile'])
+		))
+
+		// Then the root component keeps its hash
+		expect(sbom.metadata.component.hashes).to.deep.equal([{ alg: 'SHA-256', content: expectedDigest }])
+	})
+
 	/** Verifies that no coverage warning is emitted when every attempted artifact is hashed. */
 	test('verify _buildMavenHashMap stays silent when all artifacts are hashed', async () => {
 		// Given a tree whose only artifact (log4j) exists in the mock repo

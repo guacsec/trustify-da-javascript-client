@@ -182,9 +182,10 @@ export default class Java_maven extends Base_java {
 	 * @param {string} depTreeText Raw dependency tree text from mvn dependency:tree
 	 * @param {{}} [opts={}] Options bag (may contain TRUSTIFY_DA_MVN_REPO)
 	 * @param {Set<string>} [selectedPurls] When given, only artifacts with these PURLs are hashed
+	 * @param {Set<string>} [includeScopes] When given, rows resolved in other scopes are not hashed
 	 * @returns {Promise<Map<string, Array<{alg: string, content: string}>>>}
 	 */
-	async _buildMavenHashMap(depTreeText, opts = {}, selectedPurls) {
+	async _buildMavenHashMap(depTreeText, opts = {}, selectedPurls, includeScopes) {
 		const m2Repo = getCustom('TRUSTIFY_DA_MVN_REPO', path.join(os.homedir(), '.m2', 'repository'), opts)
 		const hashMap = new Map()
 		const lines = depTreeText.split(EOL)
@@ -211,6 +212,9 @@ export default class Java_maven extends Base_java {
 			// parseDependencyTree (hashMap.get(to.toString())) always hits.
 			const purl = this._coordinateToPurl(coord).toString()
 			if (selectedPurls && !selectedPurls.has(purl)) { continue }
+			// An excluded variant can share a selected component's PURL, e.g. `x:jar:1.0:test`
+			// and `x:zip:1.0:compile`. The root row has no scope and is always hashed.
+			if (includeScopes && coord.scope != null && !includeScopes.has(coord.scope)) { continue }
 			// The same artifact recurs across dependency-tree branches — notably in
 			// multi-module reactor builds, where every module re-lists shared deps.
 			// The digest is deterministic per PURL, so skip the redundant file read
@@ -271,7 +275,7 @@ export default class Java_maven extends Base_java {
 		// Attach Maven artifact hashes as a post-processing step, keeping this
 		// Maven-specific concern out of the shared dependency-tree parser.
 		// Hash only the components kept by the scope selection, not the full Maven tree.
-		const hashMap = await this._buildMavenHashMap(textGraphList, opts, new Set(sbom.getComponentPurls()));
+		const hashMap = await this._buildMavenHashMap(textGraphList, opts, new Set(sbom.getComponentPurls()), includeScopes);
 		sbom.attachHashes(hashMap);
 		return sbom.filterIgnoredDeps(ignoredDeps).getAsJsonString(opts);
 	}
