@@ -216,11 +216,19 @@ export default class Base_Java {
 	 * @protected
 	 */
 	_mavenArtifactKey({ groupId, artifactId, packaging = 'jar', classifier }) {
-		const implicitClassifier = MAVEN_JAR_TYPES.get(packaging)
-		const extension = implicitClassifier === undefined ? packaging : 'jar'
 		// Only an absent POM classifier gets the type default. A tree's null is already resolved.
-		const resolvedClassifier = classifier === undefined ? implicitClassifier : classifier
-		return `${groupId}:${artifactId}:${extension}:${resolvedClassifier ?? ''}`
+		const resolvedClassifier = classifier === undefined ? MAVEN_JAR_TYPES.get(packaging) : classifier
+		return `${groupId}:${artifactId}:${this._mavenExtension(packaging)}:${resolvedClassifier ?? ''}`
+	}
+
+	/**
+	 * The file extension of a Maven artifact type, e.g. `jar` for `test-jar`.
+	 * @param {string} packaging - the Maven type
+	 * @returns {string}
+	 * @protected
+	 */
+	_mavenExtension(packaging) {
+		return MAVEN_JAR_TYPES.has(packaging) ? 'jar' : packaging
 	}
 
 	/**

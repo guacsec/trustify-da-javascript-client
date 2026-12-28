@@ -769,6 +769,32 @@ suite('testing the java-maven SHA-256 hash computation', () => {
 		expect(hashMap.get('pkg:maven/org.osgi/core@6.0.0')[0].content).to.equal(expectedDigest)
 	})
 
+	for (const { row, fileName, purl } of [
+		{ row: 'org.example:tj:test-jar:tests:1.0:compile', fileName: 'tj-1.0-tests.jar', purl: 'pkg:maven/org.example/tj@1.0-tests' },
+		{ row: 'org.example:ejb:ejb:1.0:compile', fileName: 'ejb-1.0.jar', purl: 'pkg:maven/org.example/ejb@1.0' },
+		{ row: 'org.example:ejbc:ejb-client:client:1.0:compile', fileName: 'ejbc-1.0-client.jar', purl: 'pkg:maven/org.example/ejbc@1.0-client' },
+		{ row: 'org.example:doc:javadoc:javadoc:1.0:compile', fileName: 'doc-1.0-javadoc.jar', purl: 'pkg:maven/org.example/doc@1.0-javadoc' },
+		{ row: 'org.example:src:java-source:sources:1.0:compile', fileName: 'src-1.0-sources.jar', purl: 'pkg:maven/org.example/src@1.0-sources' },
+		{ row: 'org.example:plugin:maven-plugin:1.0:compile', fileName: 'plugin-1.0.jar', purl: 'pkg:maven/org.example/plugin@1.0' }
+	]) {
+		/** Verifies that Maven types whose artifact files are JARs are read from the .jar file. */
+		test(`verify _buildMavenHashMap reads ${row.split(':')[2]} artifacts from ${fileName}`, async () => {
+			// Given the artifact cached under its conventional .jar file name
+			const [groupId, artifactId] = row.split(':')
+			const artifactDir = path.join(tmpM2Repo, ...groupId.split('.'), artifactId, '1.0')
+			fs.mkdirSync(artifactDir, { recursive: true })
+			fs.writeFileSync(path.join(artifactDir, fileName), jarContent)
+
+			// When building the hash map from the tree row Maven prints for the type
+			const hashMap = await new Java_maven()._buildMavenHashMap(
+				`com.example:root:jar:1.0.0\n\\- ${row}\n`, { 'TRUSTIFY_DA_MVN_REPO': tmpM2Repo }
+			)
+
+			// Then the artifact is hashed
+			expect(hashMap.get(purl)).to.deep.equal([{ alg: 'SHA-256', content: expectedDigest }])
+		})
+	}
+
 	/** Verifies that POM-only artifacts are skipped and no hash is computed. */
 	test('verify _buildMavenHashMap skips pom packaging type', async () => {
 		const provider = new Java_maven()

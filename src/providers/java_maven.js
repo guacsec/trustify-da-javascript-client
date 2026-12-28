@@ -221,7 +221,7 @@ export default class Java_maven extends Base_java {
 			// and SHA-256 computation once this PURL is already hashed.
 			if (hashMap.has(purl)) { continue }
 
-			const ext = Java_maven.PACKAGING_TO_JAR[coord.packaging] || coord.packaging
+			const ext = Java_maven.PACKAGING_TO_JAR[coord.packaging] || this._mavenExtension(coord.packaging)
 			const groupPath = coord.groupId.replaceAll('.', path.sep)
 			const fileName = coord.classifier
 				? `${coord.artifactId}-${coord.version}-${coord.classifier}.${ext}`
