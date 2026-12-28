@@ -1,0 +1,5 @@
+org.example.scopes:excluded_test_parent:jar:1.0
++- org.example.scopes:compile-child-parent:jar:1.0:test
+|  \- org.example.scopes:child:jar:1.0:test
+|     \- org.example.scopes:grandchild:jar:1.0:test
+\- org.example.scopes:leaf:jar:1.0:compile

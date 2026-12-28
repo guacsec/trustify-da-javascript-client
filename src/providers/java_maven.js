@@ -8,7 +8,7 @@ import { XMLParser } from 'fast-xml-parser'
 
 import { getLicense } from '../license/license_utils.js'
 import Sbom from '../sbom.js'
-import { getCustom, invokeCommand } from '../tools.js'
+import { getCustom, getMavenIncludeScopes, invokeCommand, stripScopeArgs } from '../tools.js'
 import { filterManifestPathsByDiscoveryIgnore, resolveWorkspaceDiscoveryIgnore } from '../workspace.js'
 
 import Base_java, { ecosystem_maven } from "./base_java.js";
@@ -97,6 +97,15 @@ export default class Java_maven extends Base_java {
 		return getLicense(fromPom, manifestPath);
 	}
 
+	/** Reads additional Maven args without allowing them to pre-filter the dependency tree. */
+	#getMavenArgs(opts) {
+		const mvnArgs = JSON.parse(getCustom('TRUSTIFY_DA_MVN_ARGS', '[]', opts))
+		if (!Array.isArray(mvnArgs)) {
+			throw new Error(`configured maven args is not an array, is a ${typeof mvnArgs}`)
+		}
+		return stripScopeArgs(mvnArgs)
+	}
+
 	/**
 	 * Create a Dot Graph dependency tree for a manifest path.
 	 * @param {string} manifest - path for pom.xml
@@ -105,12 +114,10 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	async #createSbomStackAnalysis(manifest, opts = {}) {
+		const includeScopes = getMavenIncludeScopes(opts)
 		const manifestDir = path.dirname(manifest)
 		const mvn = this.selectToolBinary(manifest, opts)
-		const mvnArgs = JSON.parse(getCustom('TRUSTIFY_DA_MVN_ARGS', '[]', opts));
-		if (!Array.isArray(mvnArgs)) {
-			throw new Error(`configured maven args is not an array, is a ${typeof mvnArgs}`)
-		}
+		const mvnArgs = this.#getMavenArgs(opts)
 
 		// clean maven target
 		try {
@@ -124,12 +131,13 @@ export default class Java_maven extends Base_java {
 		let tmpDepTree = path.join(tmpDir, 'mvn_deptree.txt')
 		// build initial command (dot outputType is not available for verbose mode)
 		let depTreeCmdArgs = ['-q', 'org.apache.maven.plugins:maven-dependency-plugin:3.6.0:tree',
-			'-Dscope=compile', '-Dverbose',
+			'-Dverbose',
 			'-DoutputType=text', `-DoutputFile=${tmpDepTree}`]
 		// exclude ignored dependencies, exclude format is groupId:artifactId:scope:version.
 		// version and scope are marked as '*' if not specified (we do not use scope yet)
 		let ignoredDeps = new Array()
 		let ignoredArgs = new Array()
+		// Stack ignore markers apply across all scopes, independent of the scan selection.
 		this.#getDependencies(manifest).forEach(dep => {
 			if (dep.ignore) {
 				ignoredArgs.push(`${dep['groupId']}:${dep['artifactId']}`)
@@ -153,7 +161,7 @@ export default class Java_maven extends Base_java {
 		}
 		const depTreeContent = content.toString()
 		const hashMap = await this._buildMavenHashMap(depTreeContent, opts)
-		let sbom = this.createSbomFileFromTextFormat(depTreeContent, ignoredDeps, opts, manifest, hashMap);
+		let sbom = this.createSbomFileFromTextFormat(depTreeContent, ignoredDeps, opts, manifest, hashMap, includeScopes);
 		// delete temp file and directory
 		fs.rmSync(tmpDir, { recursive: true, force: true })
 		// return dependency graph as string
@@ -246,9 +254,12 @@ export default class Java_maven extends Base_java {
 	 * @param {{}} opts Options
 	 * @param {String} manifestPath Path to the pom.xml manifest
 	 * @param {Map<string, Array<{alg: string, content: string}>>} [hashMap] PURL→hashes map
+	 * @param {Set<string>} [includeScopes] The resolved Maven dependency scopes
 	 * @return {String} formatted sbom Json String with all dependencies
 	 */
-	createSbomFileFromTextFormat(textGraphList, ignoredDeps, opts, manifestPath, hashMap) {
+	createSbomFileFromTextFormat(
+		textGraphList, ignoredDeps, opts, manifestPath, hashMap, includeScopes = getMavenIncludeScopes(opts)
+	) {
 		let lines = textGraphList.split(EOL);
 		// get root component
 		let root = lines[0];
@@ -256,7 +267,7 @@ export default class Java_maven extends Base_java {
 		const license = this.readLicenseFromManifest(manifestPath);
 		let sbom = new Sbom();
 		sbom.addRoot(rootPurl, license);
-		this.parseDependencyTree(root, 0, lines.slice(1), sbom);
+		this.parseDependencyTree(root, lines.slice(1), sbom, includeScopes);
 		// Attach Maven artifact hashes as a post-processing step, keeping this
 		// Maven-specific concern out of the shared dependency-tree parser.
 		sbom.attachHashes(hashMap);
@@ -270,11 +281,9 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	#getSbomForComponentAnalysis(manifestPath, opts = {}) {
+		const includeScopes = getMavenIncludeScopes(opts)
 		const mvn = this.selectToolBinary(manifestPath, opts)
-		const mvnArgs = JSON.parse(getCustom('TRUSTIFY_DA_MVN_ARGS', '[]', opts));
-		if (!Array.isArray(mvnArgs)) {
-			throw new Error(`configured maven args is not an array, is a ${typeof mvnArgs}`)
-		}
+		const mvnArgs = this.#getMavenArgs(opts)
 
 		const tmpEffectivePom = path.resolve(path.join(path.dirname(manifestPath), 'effective-pom.xml'))
 
@@ -284,12 +293,12 @@ export default class Java_maven extends Base_java {
 		} catch (error) {
 			throw new Error(`failed creating maven effective pom`, { cause: error })
 		}
-		// iterate over all dependencies in original pom and collect all ignored ones
+		// collect ignored dependencies from the original pom, whatever their scope
 		let ignored = this.#getDependencies(manifestPath).filter(d => d.ignore)
-		// iterate over all dependencies and create a package for every non-ignored one
+		// keep every effective-pom dependency in a selected scope that is not ignored
 		/** @type [Dependency] */
 		let dependencies = this.#getDependencies(tmpEffectivePom)
-			.filter(d => !this.#dependencyIn(d, ignored))
+			.filter(d => includeScopes.has(d.scope) && !this.#dependencyIn(d, ignored))
 		dependencies = this.#resolveVersionRanges(dependencies, manifestPath, opts)
 		let sbom = new Sbom();
 		let rootDependency = this.#getRootFromPom(tmpEffectivePom, manifestPath);
@@ -343,6 +352,7 @@ export default class Java_maven extends Base_java {
 	/**
 	 * Get a list of dependencies with marking of dependencies commented with
 	 * <!--exhortignore--> or <!--trustify-da-ignore-->.
+	 * Every declaration is returned with its real scope; an absent scope defaults to `compile`.
 	 * @param {string} manifest - path for pom.xml
 	 * @returns {[Dependency]} an array of dependencies
 	 * @private
@@ -378,15 +388,13 @@ export default class Java_maven extends Base_java {
 			if (dep['#comment'] && [].concat(dep['#comment']).some(comment => IGNORE_MARKER_REGEX.test(comment))) { // #comment is an array or a string
 				ignore = true
 			}
-			if (dep['scope'] !== 'test') {
-				ignored.push({
-					groupId: dep['groupId'],
-					artifactId: dep['artifactId'],
-					version: dep['version'] ? dep['version'].toString() : '*',
-					scope: '*',
-					ignore: ignore
-				})
-			}
+			ignored.push({
+				groupId: dep['groupId'],
+				artifactId: dep['artifactId'],
+				version: dep['version'] ? dep['version'].toString() : '*',
+				scope: dep['scope'] || 'compile',
+				ignore: ignore
+			})
 		})
 		// return list of dependencies
 		return ignored
@@ -401,7 +409,8 @@ export default class Java_maven extends Base_java {
 	 * @private
 	 */
 	#dependencyIn(dep, deps) {
-		return deps.filter(d => dep.artifactId === d.artifactId && dep.groupId === d.groupId && dep.scope === d.scope).length > 0
+		// Ignore markers match across scopes, as when every POM entry used '*'.
+		return deps.some(d => dep.artifactId === d.artifactId && dep.groupId === d.groupId)
 	}
 
 	/**
@@ -432,7 +441,7 @@ export default class Java_maven extends Base_java {
 		}
 
 		const mvn = this.selectToolBinary(manifestPath, opts)
-		const mvnArgs = JSON.parse(getCustom('TRUSTIFY_DA_MVN_ARGS', '[]', opts));
+		const mvnArgs = this.#getMavenArgs(opts)
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'trustify_da_range_'))
 		const tmpDepTree = path.join(tmpDir, 'mvn_deptree_ranges.txt')
 
@@ -440,7 +449,6 @@ export default class Java_maven extends Base_java {
 			this._invokeCommand(mvn, [
 				'-q',
 				'org.apache.maven.plugins:maven-dependency-plugin:3.6.0:tree',
-				'-Dscope=compile',
 				'-DoutputType=text',
 				`-DoutputFile=${tmpDepTree}`,
 				...mvnArgs
@@ -449,20 +457,21 @@ export default class Java_maven extends Base_java {
 			const content = fs.readFileSync(tmpDepTree)
 			const lines = content.toString().split(EOL).filter(l => l.trim() !== '')
 
-			// Build a map of groupId:artifactId -> resolved version from depth-1 entries
+			// Build a map of groupId:artifactId:scope -> resolved version from depth-1 entries,
+			// so a copy in one scope cannot overwrite the version of a copy in another.
 			/** @type {Map<string, string>} */
 			const resolvedVersions = new Map()
 			for (const line of lines) {
 				if (this._getDepth(line) === 1) {
-					const purl = this.parseDep(line)
-					resolvedVersions.set(`${purl.namespace}:${purl.name}`, purl.version)
+					const coord = this.parseCoordinate(line)
+					resolvedVersions.set(`${coord.groupId}:${coord.artifactId}:${coord.scope}`, coord.version)
 				}
 			}
 
 			// Replace version ranges with resolved concrete versions
 			return dependencies.map(dep => {
 				if (this.#isVersionRange(dep.version)) {
-					const key = `${dep.groupId}:${dep.artifactId}`
+					const key = `${dep.groupId}:${dep.artifactId}:${dep.scope}`
 					const resolved = resolvedVersions.get(key)
 					if (resolved) {
 						return { ...dep, version: resolved }

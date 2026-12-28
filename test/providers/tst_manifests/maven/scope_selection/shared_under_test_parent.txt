@@ -1,0 +1,6 @@
+org.example.scopes:shared_under_test_parent:jar:1.0
++- org.example.scopes:test-parent:jar:1.0:test
+|  \- org.example.scopes:shared:jar:1.0:compile
+|     \- org.example.scopes:shared-child:jar:1.0:compile
+\- org.example.scopes:compile-parent:jar:1.0:compile
+   \- (org.example.scopes:shared:jar:1.0:compile - omitted for duplicate)
