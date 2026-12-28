@@ -160,11 +160,7 @@ export default class Java_maven extends Base_java {
 			console.error("Dependency tree that will be used as input for creating the BOM =>" + EOL + EOL + content.toString())
 		}
 		const depTreeContent = content.toString()
-		const sbomModel = this._buildSbomFromTextFormat(depTreeContent, manifest, includeScopes)
-		// Hash only the components kept by the scope selection, not the full Maven tree.
-		const hashMap = await this._buildMavenHashMap(depTreeContent, opts, new Set(sbomModel.getComponentPurls()))
-		sbomModel.attachHashes(hashMap)
-		const sbom = sbomModel.filterIgnoredDeps(ignoredDeps).getAsJsonString(opts)
+		const sbom = await this.createSbomFileFromTextFormat(depTreeContent, ignoredDeps, opts, manifest, includeScopes)
 		// delete temp file and directory
 		fs.rmSync(tmpDir, { recursive: true, force: true })
 		// return dependency graph as string
@@ -258,27 +254,12 @@ export default class Java_maven extends Base_java {
 	 * @param {[String]} ignoredDeps List of ignored dependencies to be omitted from sbom
 	 * @param {{}} opts Options
 	 * @param {String} manifestPath Path to the pom.xml manifest
-	 * @param {Map<string, Array<{alg: string, content: string}>>} [hashMap] PURL→hashes map
 	 * @param {Set<string>} [includeScopes] The resolved Maven dependency scopes
-	 * @return {String} formatted sbom Json String with all dependencies
+	 * @return {Promise<String>} formatted sbom Json String with all dependencies
 	 */
-	createSbomFileFromTextFormat(
-		textGraphList, ignoredDeps, opts, manifestPath, hashMap, includeScopes = getMavenIncludeScopes(opts)
+	async createSbomFileFromTextFormat(
+		textGraphList, ignoredDeps, opts, manifestPath, includeScopes = getMavenIncludeScopes(opts)
 	) {
-		const sbom = this._buildSbomFromTextFormat(textGraphList, manifestPath, includeScopes);
-		// Attach Maven artifact hashes as a post-processing step, keeping this
-		// Maven-specific concern out of the shared dependency-tree parser.
-		sbom.attachHashes(hashMap);
-		return sbom.filterIgnoredDeps(ignoredDeps).getAsJsonString(opts);
-	}
-
-	/**
-	 * @param {String} textGraphList Text graph String of the manifest
-	 * @param {String} manifestPath Path to the pom.xml manifest
-	 * @param {Set<string>} includeScopes The resolved Maven dependency scopes
-	 * @return {Sbom} sbom with the selected dependencies, before hashes and ignores are applied
-	 */
-	_buildSbomFromTextFormat(textGraphList, manifestPath, includeScopes) {
 		let lines = textGraphList.split(EOL);
 		// get root component
 		let root = lines[0];
@@ -287,7 +268,12 @@ export default class Java_maven extends Base_java {
 		let sbom = new Sbom();
 		sbom.addRoot(rootPurl, license);
 		this.parseDependencyTree(root, lines.slice(1), sbom, includeScopes);
-		return sbom;
+		// Attach Maven artifact hashes as a post-processing step, keeping this
+		// Maven-specific concern out of the shared dependency-tree parser.
+		// Hash only the components kept by the scope selection, not the full Maven tree.
+		const hashMap = await this._buildMavenHashMap(textGraphList, opts, new Set(sbom.getComponentPurls()));
+		sbom.attachHashes(hashMap);
+		return sbom.filterIgnoredDeps(ignoredDeps).getAsJsonString(opts);
 	}
 
 	/**

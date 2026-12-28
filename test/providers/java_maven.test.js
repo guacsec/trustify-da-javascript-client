@@ -150,6 +150,12 @@ suite('testing Maven scope selection', function () {
 	const realTree = name => fs.readFileSync(`${fixtures}/scope_selection/${name}.txt`, 'utf8')
 		.trimEnd().split(/\r?\n/).join(os.EOL)
 	const scopePurl = (name, version = '1.0') => `pkg:maven/org.example.scopes/${name}@${version}`
+	let emptyM2Repo
+	suiteSetup(() => { emptyM2Repo = fs.mkdtempSync(path.join(os.tmpdir(), 'trustify_da_m2_empty_')) })
+	suiteTeardown(() => fs.rmSync(emptyM2Repo, { recursive: true, force: true }))
+	/** Builds a stack SBOM from a tree on the same path as provideStack, without reading ~/.m2. */
+	const sbomFromTree = async (tree, opts = {}) => JSON.parse(await new Java_maven()
+		.createSbomFileFromTextFormat(tree, [], { TRUSTIFY_DA_MVN_REPO: emptyM2Repo, ...opts }, scopedManifest))
 
 	for (const { scopes, included, excluded } of [
 		{ scopes: 'compile,runtime', included: 'gson', excluded: 'javax.servlet-api' },
@@ -257,45 +263,42 @@ suite('testing Maven scope selection', function () {
 	})
 
 	/** Verifies that a classifier beginning with a scope name is not the scope column. */
-	test('includes provided and system dependencies by default', () => {
+	test('includes provided and system dependencies by default', async () => {
 		// Given a real tree whose system dependency has a classifier beginning with "test"
-		const provider = new Java_maven()
 		const tree = realTree('provided_and_system')
 
 		// When generating default and narrowed SBOMs from the same tree
-		const defaults = provider.createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map())
-		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,runtime' }
-		const narrowed = provider.createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map())
+		const defaults = await sbomFromTree(tree)
+		const narrowed = await sbomFromTree(tree, { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile,runtime' })
 
 		// Then the default includes both dependencies, while the narrowed set excludes both
-		expect(JSON.parse(defaults).components.map(component => component.name))
+		expect(defaults.components.map(component => component.name))
 			.to.have.members(['leaf', 'local-library'])
-		expect(JSON.parse(narrowed).components ?? []).to.deep.equal([])
+		expect(narrowed.components ?? []).to.deep.equal([])
 	})
 
 	/** Verifies that omitted rows use the winning artifact's scope, including aliases and classifiers. */
-	test('filters omitted rows by their resolved scope', () => {
+	test('filters omitted rows by their resolved scope', async () => {
 		// Given a real tree where compile artifacts repeat as omitted rows labeled with the runtime path scope,
 		// including a test-jar printed as jar:tests and a classified conflict
-		const provider = new Java_maven()
 		const tree = realTree('omitted_rows_with_path_scopes')
 		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'runtime' }
 
 		// When generating a runtime-only SBOM
-		const sbom = JSON.parse(provider.createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
+		const sbom = await sbomFromTree(tree, opts)
 
 		// Then no runtime-labeled duplicate or conflict pulls a compile artifact into the SBOM
 		expect(sbom.components.map(component => component.name)).to.have.members(['runtime-parent'])
 	})
 
 	/** Verifies that an excluded artifact type cannot overwrite the scope of a selected artifact. */
-	test('keeps the compile JAR when the same coordinates have a test POM', () => {
+	test('keeps the compile JAR when the same coordinates have a test POM', async () => {
 		// Given a real tree with two artifact types that use the same SBOM PURL
 		const tree = realTree('jar_and_pom_types')
 
 		// When generating a compile-only SBOM
 		const opts = { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'compile' }
-		const sbom = JSON.parse(new Java_maven().createSbomFileFromTextFormat(tree, [], opts, scopedManifest, new Map()))
+		const sbom = await sbomFromTree(tree, opts)
 
 		// Then the compile JAR and its direct edge remain
 		expect(sbom.components?.map(component => component.purl)).to.deep.equal([scopePurl('leaf')])
@@ -307,12 +310,10 @@ suite('testing Maven scope selection', function () {
 		{ excluded: 'compile', tree: 'excluded_compile_parent', opts: { TRUSTIFY_DA_MVN_INCLUDE_SCOPES: 'runtime' } }
 	]) {
 		/** Verifies that selected dependencies cannot bypass an excluded parent or remain disconnected. */
-		test(`prunes descendants reached only through an excluded ${excluded} parent`, () => {
+		test(`prunes descendants reached only through an excluded ${excluded} parent`, async () => {
 			// Given a real tree with two descendants behind an excluded parent and one direct dependency
-			const provider = new Java_maven()
-
 			// When generating an SBOM without the parent's scope
-			const sbom = JSON.parse(provider.createSbomFileFromTextFormat(realTree(tree), [], opts, scopedManifest, new Map()))
+			const sbom = await sbomFromTree(realTree(tree), opts)
 
 			// Then only the directly reachable dependency and its original edge remain
 			expect(sbom.components.map(component => component.purl)).to.deep.equal([scopePurl('leaf')])
@@ -324,14 +325,13 @@ suite('testing Maven scope selection', function () {
 	}
 
 	/** Verifies that a dependency Maven prints under an excluded parent keeps its children under a selected parent. */
-	test('keeps a dependency under its selected parents when its resolved row is not', () => {
+	test('keeps a dependency under its selected parents when its resolved row is not', async () => {
 		// Given a real tree where Maven prints a compile dependency in full under a test parent,
 		// and only as an omitted duplicate, without children, under a compile parent
-		const provider = new Java_maven()
 		const tree = realTree('shared_under_test_parent')
 
 		// When generating an SBOM with the default selection
-		const sbom = JSON.parse(provider.createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map()))
+		const sbom = await sbomFromTree(tree)
 
 		// Then the dependency and its child stay under the compile parent, as on Maven's compile classpath
 		expect(sbom.dependencies).to.have.deep.members([
@@ -347,13 +347,13 @@ suite('testing Maven scope selection', function () {
 	 * produced before scope selection. Known gap: Maven also ships the winner's child, but conflict rows
 	 * drop the classifier from their PURL, so they cannot be matched to the winner's row.
 	 */
-	test('keeps the earlier output for a classified artifact that loses a version conflict', () => {
+	test('keeps the earlier output for a classified artifact that loses a version conflict', async () => {
 		// Given a real tree where the classified winner is printed under a test parent
 		// and the losing version is omitted for conflict under a compile parent
 		const tree = realTree('classified_conflict')
 
 		// When generating an SBOM with the default selection
-		const sbom = JSON.parse(new Java_maven().createSbomFileFromTextFormat(tree, [], {}, scopedManifest, new Map()))
+		const sbom = await sbomFromTree(tree)
 
 		// Then the conflict keeps its unclassified PURL, and the winner's child is neither kept nor left disconnected
 		const parent = scopePurl('native-1-parent')
@@ -801,30 +801,22 @@ suite('testing the java-maven SHA-256 hash computation', () => {
 	})
 
 	/** Verifies that hashes flow through createSbomFileFromTextFormat into SBOM components. */
-	test('verify hashes appear in SBOM components via createSbomFileFromTextFormat', () => {
-		// Given a dependency tree and a hash map with an entry
-		const clock = useFakeTimers({ now: new Date('2023-08-07T00:00:00.000Z'), toFake: ['Date'] })
-		try {
-			const provider = new Java_maven()
-			const depTree = 'com.example:root:jar:1.0.0\n\\- log4j:log4j:jar:1.2.17:compile'
-			const hashMap = new Map()
-			hashMap.set('pkg:maven/log4j/log4j@1.2.17', [{ alg: 'SHA-256', content: 'abcdef1234567890' }])
+	test('verify hashes appear in SBOM components via createSbomFileFromTextFormat', async () => {
+		// Given a dependency tree whose jar exists in the mock .m2 repo
+		const provider = new Java_maven()
+		const depTree = 'com.example:root:jar:1.0.0\n\\- log4j:log4j:jar:1.2.17:compile'
 
-			// When creating the SBOM with the hash map
-			const sbomJson = provider.createSbomFileFromTextFormat(
-				depTree, [], {},
-				'test/providers/tst_manifests/maven/pom_deps_with_no_ignore/pom.xml',
-				hashMap
-			)
-			const sbom = JSON.parse(sbomJson)
+		// When creating the SBOM on the same path as stack analysis
+		const sbomJson = await provider.createSbomFileFromTextFormat(
+			depTree, [], { 'TRUSTIFY_DA_MVN_REPO': tmpM2Repo },
+			'test/providers/tst_manifests/maven/pom_deps_with_no_ignore/pom.xml'
+		)
+		const sbom = JSON.parse(sbomJson)
 
-			// Then the log4j component includes the hash
-			const log4jComponent = sbom.components.find(c => c.name === 'log4j')
-			expect(log4jComponent).to.exist
-			expect(log4jComponent.hashes).to.deep.equal([{ alg: 'SHA-256', content: 'abcdef1234567890' }])
-		} finally {
-			clock.restore()
-		}
+		// Then the log4j component includes the hash of its jar
+		const log4jComponent = sbom.components.find(c => c.name === 'log4j')
+		expect(log4jComponent).to.exist
+		expect(log4jComponent.hashes).to.deep.equal([{ alg: 'SHA-256', content: expectedDigest }])
 	})
 
 	/** Verifies that lines with empty parts from DEP_REGEX mismatch are skipped without error. */
