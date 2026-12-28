@@ -1,0 +1,3 @@
+org.example.scopes:provided_and_system:jar:1.0
++- org.example.scopes:leaf:jar:1.0:provided
+\- org.example.scopes:local-library:jar:test-fixture:1.0:system

@@ -1,0 +1,9 @@
+org.example.scopes:omitted_rows_with_path_scopes:jar:1.0
++- org.example.scopes:leaf:jar:1.0:compile
++- org.example.scopes:shared-child:test-jar:tests:1.0:compile
++- org.example.scopes:native:jar:linux:2.0:compile
+|  \- org.example.scopes:native-child:jar:1.0:compile
+\- org.example.scopes:runtime-parent:jar:1.0:runtime
+   +- (org.example.scopes:leaf:jar:1.0:runtime - omitted for duplicate)
+   +- (org.example.scopes:shared-child:jar:tests:1.0:runtime - omitted for duplicate)
+   \- (org.example.scopes:native:jar:linux:1.0:runtime - omitted for conflict with 2.0)
